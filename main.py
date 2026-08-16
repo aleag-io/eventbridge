@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -9,11 +10,13 @@ import socketserver
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib import error, request
+from urllib.parse import parse_qs, urlparse
 
 
 logging.basicConfig(
@@ -61,6 +64,11 @@ def sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()
 
 
+def webhook_signature(secret: str, body: bytes) -> str:
+    """HMAC-SHA256 of the raw body — the SRE agent's inbound webhook scheme."""
+    return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
 class DedupeCache:
     def __init__(self, ttl_seconds: int, max_size: int) -> None:
         self.ttl_seconds = ttl_seconds
@@ -85,6 +93,39 @@ class DedupeCache:
 
             self._cache[key] = now
             return False
+
+
+class EventLog:
+    def __init__(self, max_size: int) -> None:
+        self.max_size = max(1, max_size)
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._events: Deque[Dict[str, Any]] = deque(maxlen=self.max_size)
+
+    def append(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            record = dict(event)
+            record["id"] = self._seq
+            self._events.append(record)
+            return dict(record)
+
+    def list_since(self, after: int = 0, limit: int = 200) -> Tuple[List[Dict[str, Any]], int, int]:
+        if limit < 1:
+            limit = 1
+        with self._lock:
+            latest_id = self._seq
+            size = len(self._events)
+            events = [dict(event) for event in self._events if int(event["id"]) > after]
+        if after <= 0 and len(events) > limit:
+            events = events[-limit:]
+        elif len(events) > limit:
+            events = events[:limit]
+        return events, latest_id, size
+
+    def snapshot(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(event) for event in self._events]
 
 
 class ConfigStore:
@@ -242,14 +283,13 @@ class WebhookClient:
         self.backoff_seconds = backoff_seconds
 
     def send(self, url: str, token: str, payload: Dict[str, Any]) -> Tuple[bool, str]:
+        body = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "eventbridge/1.0",
         }
         if token:
-            headers["Authorization"] = f"Bearer {token}"
-
-        body = json.dumps(payload).encode("utf-8")
+            headers["X-SRE-Signature"] = webhook_signature(token, body)
 
         for attempt in range(1, self.retries + 2):
             req = request.Request(url, data=body, headers=headers, method="POST")
@@ -288,6 +328,7 @@ class EventBridge:
         self.max_message_length = env_int("MAX_MESSAGE_LENGTH", 4096)
         self.queue_max_size = env_int("QUEUE_MAX_SIZE", 10000)
         self.config = ConfigStore(os.getenv("CONFIG_FILE", "/data/config.json"))
+        self.event_log = EventLog(env_int("EVENT_LOG_SIZE", 500))
         self.dedupe = DedupeCache(env_int("DEDUPE_TTL_SECONDS", 120), env_int("DEDUPE_MAX_SIZE", 5000))
         self.webhook = WebhookClient(
             timeout=env_int("WEBHOOK_TIMEOUT_SECONDS", 10),
@@ -301,13 +342,13 @@ class EventBridge:
     def render_ui(self) -> str:
         auth_state = "enabled" if self.web_password else "disabled"
         page = """<!doctype html>
-<html lang=\"en\">
+<html lang="en">
 <head>
-  <meta charset=\"utf-8\" />
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>EventBridge Admin</title>
   <style>
-    :root {{
+    :root {
       --bg: #eef3f9;
       --panel: #ffffff;
       --text: #0f172a;
@@ -315,188 +356,516 @@ class EventBridge:
       --accent: #0f766e;
       --danger: #b91c1c;
       --border: #dbe4ee;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{ margin: 0; background: radial-gradient(circle at 10% 10%, #d9f3ee, transparent 30%), var(--bg); font-family: ui-sans-serif, -apple-system, Segoe UI, sans-serif; color: var(--text); }}
-    main {{ max-width: 980px; margin: 1.25rem auto; padding: 1rem; }}
-    .card {{ background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 1rem; margin-bottom: 1rem; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.06); }}
-    .row {{ display: grid; gap: 0.8rem; grid-template-columns: 1fr 1fr; }}
-    label {{ display: block; color: var(--muted); font-size: 0.9rem; margin-bottom: 0.2rem; }}
-    input, textarea {{ width: 100%; border: 1px solid var(--border); border-radius: 10px; padding: 0.55rem 0.65rem; font: inherit; }}
-    table {{ width: 100%; border-collapse: collapse; }}
-    th, td {{ border-bottom: 1px solid var(--border); text-align: left; padding: 0.55rem; }}
-    button {{ border: 0; border-radius: 10px; padding: 0.55rem 0.85rem; cursor: pointer; font-weight: 600; }}
-    .primary {{ background: var(--accent); color: white; }}
-    .danger {{ background: var(--danger); color: white; }}
-    .toolbar {{ display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.8rem; }}
-    .meta {{ color: var(--muted); font-size: 0.9rem; }}
-    @media (max-width: 820px) {{ .row {{ grid-template-columns: 1fr; }} }}
+      --warn: #b45309;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: radial-gradient(circle at 10% 10%, #d9f3ee, transparent 30%), var(--bg); font-family: ui-sans-serif, -apple-system, Segoe UI, sans-serif; color: var(--text); }
+    main { max-width: 1100px; margin: 1.25rem auto; padding: 1rem; }
+    h1, h2 { margin: 0 0 0.4rem; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 1rem; margin-bottom: 1rem; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.06); }
+    .row { display: grid; gap: 0.8rem; grid-template-columns: 1fr 1fr; }
+    .head { display: flex; justify-content: space-between; gap: 0.8rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.6rem; }
+    label { display: block; color: var(--muted); font-size: 0.9rem; margin-bottom: 0.2rem; }
+    input, textarea { width: 100%; border: 1px solid var(--border); border-radius: 10px; padding: 0.55rem 0.65rem; font: inherit; }
+    input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { border-bottom: 1px solid var(--border); text-align: left; padding: 0.55rem; vertical-align: top; }
+    th { color: var(--muted); font-size: 0.8rem; font-weight: 600; letter-spacing: 0.02em; }
+    button { border: 0; border-radius: 10px; padding: 0.55rem 0.85rem; cursor: pointer; font-weight: 600; background: #e2e8f0; color: var(--text); }
+    .primary { background: var(--accent); color: white; }
+    .danger { background: var(--danger); color: white; }
+    .toolbar { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin-top: 0.8rem; }
+    .meta { color: var(--muted); font-size: 0.9rem; }
+    .filters { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+    .filters button.on { background: var(--accent); color: white; }
+    .pause { display: flex; gap: 0.4rem; align-items: center; color: var(--muted); font-size: 0.9rem; white-space: nowrap; }
+    .pause input { width: auto; }
+    .msg { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; max-width: 52rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .event-row { cursor: pointer; }
+    .event-row:hover { background: #f8fafc; }
+    .event-row.preview-hit { background: #ccfbf1; }
+    .event-row.selected { background: #e0f2fe; }
+    .badge { display: inline-block; border-radius: 999px; padding: 0.12rem 0.5rem; font-size: 0.75rem; font-weight: 700; }
+    .badge.unmatched { background: #e2e8f0; color: #334155; }
+    .badge.queued { background: #ccfbf1; color: #115e59; }
+    .badge.deduped { background: #e0e7ff; color: #3730a3; }
+    .badge.no_webhook, .badge.dropped { background: #ffedd5; color: var(--warn); }
+    .event-detail pre { margin: 0 0 0.6rem; white-space: pre-wrap; word-break: break-word; background: #0f172a; color: #e2e8f0; border-radius: 10px; padding: 0.75rem; font-size: 0.85rem; max-height: 16rem; overflow: auto; }
+    @media (max-width: 820px) { .row { grid-template-columns: 1fr; } .msg { max-width: 14rem; } }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   </style>
 </head>
 <body>
   <main>
-    <section class=\"card\">
-      <h1 style=\"margin:0\">EventBridge Admin</h1>
-            <p class=\"meta\">Runtime config for syslog event routing. Auth is __AUTH_STATE__.</p>
+    <section class="card">
+      <h1>EventBridge Admin</h1>
+      <p class="meta">Syslog in, regex out. Auth is __AUTH_STATE__.</p>
     </section>
 
-    <section class=\"card\">
-      <div class=\"row\">
+    <section class="card">
+      <div class="row">
         <div>
-          <label for=\"webhookUrl\">Claude Webhook URL</label>
-          <input id=\"webhookUrl\" placeholder=\"https://...\" />
+          <label for="webhookUrl">SRE Agent webhook URL</label>
+          <input id="webhookUrl" placeholder="https://…/webhooks/eventbridge" />
         </div>
         <div>
-          <label for=\"webhookToken\">Webhook Token (blank = keep current)</label>
-          <input id=\"webhookToken\" type=\"password\" />
+          <label for="webhookToken">HMAC secret (blank = keep current)</label>
+          <input id="webhookToken" type="password" />
         </div>
       </div>
-      <div class=\"row\" style=\"margin-top: 0.8rem;\">
+      <div class="row" style="margin-top: 0.8rem;">
         <div>
-          <label for=\"sourceName\">Source Name</label>
-          <input id=\"sourceName\" />
+          <label for="sourceName">Source Name</label>
+          <input id="sourceName" />
         </div>
         <div>
-          <label for=\"environment\">Environment</label>
-          <input id=\"environment\" />
+          <label for="environment">Environment</label>
+          <input id="environment" />
         </div>
       </div>
     </section>
 
-    <section class=\"card\">
-      <h2 style=\"margin-top:0\">Rules</h2>
-      <p class=\"meta\">Rules are matched top-to-bottom. First matching rule sends the event.</p>
+    <section class="card">
+      <div class="head">
+        <div>
+          <h2>Received Events</h2>
+          <p class="meta">Every syslog line, including unmatched. Newest at the top. In-memory only.</p>
+        </div>
+        <div class="filters">
+          <button type="button" data-filter="all" class="on">All</button>
+          <button type="button" data-filter="unmatched">Unmatched</button>
+          <button type="button" data-filter="matched">Matched</button>
+        </div>
+        <label class="pause"><input id="pauseLive" type="checkbox" /> Pause live updates</label>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Sender</th><th>Message</th><th>Status</th></tr>
+          </thead>
+          <tbody id="eventsBody"></tbody>
+        </table>
+      </div>
+      <label for="draftPattern" style="margin-top:0.9rem;">Draft regex</label>
+      <input id="draftPattern" spellcheck="false" placeholder="Select text in an event, then use it as a regex" />
+      <p id="previewStatus" class="meta">Matches 0 of 0 recent events</p>
+      <div class="toolbar">
+        <button type="button" id="useSelection">Use selection as regex</button>
+        <button type="button" class="primary" id="addAsRule">Add as rule</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <label for="testMessage">Test Message</label>
+      <textarea id="testMessage" rows="3" placeholder="Paste a syslog line to inject it into the log"></textarea>
+      <div class="toolbar">
+        <button type="button" id="sendTest">Send Test</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Rules</h2>
+      <p class="meta">Rules are matched top-to-bottom. First matching rule sends the event.</p>
       <table>
         <thead>
           <tr><th>Enabled</th><th>Name</th><th>Regex</th><th>Action</th></tr>
         </thead>
-        <tbody id=\"rulesBody\"></tbody>
+        <tbody id="rulesBody"></tbody>
       </table>
-      <div class=\"toolbar\">
-        <button onclick=\"addRule()\">Add Rule</button>
+      <div class="toolbar">
+        <button type="button" id="addRule">Add Rule</button>
       </div>
     </section>
 
-    <section class=\"card\">
-      <label for=\"testMessage\">Test Message</label>
-      <textarea id=\"testMessage\" rows=\"3\"></textarea>
-      <div class=\"toolbar\">
-        <button onclick=\"sendTest()\">Send Test</button>
+    <section class="card">
+      <div class="toolbar">
+        <button type="button" class="primary" id="saveConfig">Save</button>
+        <button type="button" id="reloadConfig">Reload</button>
       </div>
-    </section>
-
-    <section class=\"card\">
-      <div class=\"toolbar\">
-        <button class=\"primary\" onclick=\"saveConfig()\">Save</button>
-        <button onclick=\"loadConfig()\">Reload</button>
-      </div>
-      <p id=\"status\" class=\"meta\"></p>
+      <p id="status" class="meta"></p>
     </section>
   </main>
 
   <script>
-    function status(text, isErr=false) {{
-      const el = document.getElementById('status');
+    const ev = {
+      latestId: 0,
+      items: [],
+      paused: false,
+      filter: "all",
+      selectedId: null,
+      previewIds: new Set(),
+      previewTimer: null,
+    };
+
+    const DISPOSITION_LABEL = {
+      unmatched: "unmatched",
+      queued: "queued",
+      deduped: "deduped",
+      no_webhook: "no webhook",
+      dropped: "dropped",
+    };
+
+    function status(text, isErr) {
+      const el = document.getElementById("status");
       el.textContent = text;
-      el.style.color = isErr ? '#b91c1c' : '#475569';
-    }}
+      el.style.color = isErr ? "#b91c1c" : "#475569";
+    }
 
-    function row(rule = null) {{
-      const tr = document.createElement('tr');
+    function inputCell(className, value) {
+      const td = document.createElement("td");
+      const input = document.createElement("input");
+      input.className = className;
+      input.value = value || "";
+      td.appendChild(input);
+      return td;
+    }
+
+    function row(rule) {
+      const tr = document.createElement("tr");
       tr.dataset.id = (rule && rule.id) || crypto.randomUUID();
-      const name = (rule && rule.name) || '';
-      const pattern = (rule && rule.pattern) || '';
-      const enabled = !rule || rule.enabled !== false;
-      tr.innerHTML = `
-        <td><input type=\"checkbox\" class=\"enabled\" ${{enabled ? 'checked' : ''}} /></td>
-        <td><input class=\"name\" value=\"${{name.replaceAll('"', '&quot;')}}\" /></td>
-        <td><input class=\"pattern\" value=\"${{pattern.replaceAll('"', '&quot;')}}\" /></td>
-        <td><button class=\"danger\" onclick=\"removeRule(this)\">Delete</button></td>
-      `;
+
+      const enabledTd = document.createElement("td");
+      const enabled = document.createElement("input");
+      enabled.type = "checkbox";
+      enabled.className = "enabled";
+      enabled.checked = !rule || rule.enabled !== false;
+      enabledTd.appendChild(enabled);
+
+      const actionTd = document.createElement("td");
+      const del = document.createElement("button");
+      del.className = "danger";
+      del.type = "button";
+      del.textContent = "Delete";
+      del.addEventListener("click", function () { tr.remove(); });
+      actionTd.appendChild(del);
+
+      tr.append(enabledTd, inputCell("name", rule && rule.name), inputCell("pattern", rule && rule.pattern), actionTd);
       return tr;
-    }}
+    }
 
-    function renderRules(rules) {{
-      const body = document.getElementById('rulesBody');
-      body.innerHTML = '';
-      (rules || []).forEach(r => body.appendChild(row(r)));
+    function renderRules(rules) {
+      const body = document.getElementById("rulesBody");
+      body.replaceChildren();
+      (rules || []).forEach(function (rule) { body.appendChild(row(rule)); });
       if (!rules || rules.length === 0) body.appendChild(row());
-    }}
+    }
 
-    function removeRule(btn) {{
-      btn.closest('tr').remove();
-    }}
+    function addRule(rule) {
+      document.getElementById("rulesBody").appendChild(row(rule || null));
+    }
 
-    function addRule() {{
-      document.getElementById('rulesBody').appendChild(row());
-    }}
-
-    function collectRules() {{
-      return [...document.querySelectorAll('#rulesBody tr')].map((tr, idx) => {{
-        return {{
+    function collectRules() {
+      return Array.prototype.slice.call(document.querySelectorAll("#rulesBody tr")).map(function (tr, idx) {
+        return {
           id: tr.dataset.id,
-          name: tr.querySelector('.name').value.trim() || `rule-${{idx + 1}}`,
-          pattern: tr.querySelector('.pattern').value.trim(),
-          enabled: tr.querySelector('.enabled').checked,
-        }};
-      }}).filter(r => r.pattern);
-    }}
+          name: tr.querySelector(".name").value.trim() || ("rule-" + (idx + 1)),
+          pattern: tr.querySelector(".pattern").value.trim(),
+          enabled: tr.querySelector(".enabled").checked,
+        };
+      }).filter(function (rule) { return rule.pattern; });
+    }
 
-    async function loadConfig() {{
-      status('Loading...');
-      const res = await fetch('/api/config');
-      if (!res.ok) {{ status('Load failed', true); return; }}
+    function formatTime(iso) {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso || "";
+      return d.toISOString().slice(11, 19) + "Z";
+    }
+
+    function setPaused(paused) {
+      ev.paused = !!paused;
+      document.getElementById("pauseLive").checked = ev.paused;
+    }
+
+    function visibleEvents() {
+      return ev.items.filter(function (event) {
+        if (ev.filter === "unmatched") return event.disposition === "unmatched";
+        if (ev.filter === "matched") return event.disposition !== "unmatched";
+        return true;
+      });
+    }
+
+    function eventRow(event) {
+      const tr = document.createElement("tr");
+      tr.className = "event-row";
+      if (ev.selectedId === event.id) tr.classList.add("selected");
+      if (ev.previewIds.has(event.id)) tr.classList.add("preview-hit");
+      tr.addEventListener("click", function () {
+        ev.selectedId = ev.selectedId === event.id ? null : event.id;
+        renderEvents();
+      });
+
+      const time = document.createElement("td");
+      time.textContent = formatTime(event.timestamp);
+      time.title = event.timestamp || "";
+
+      const sender = document.createElement("td");
+      sender.textContent = event.sender_ip || "";
+
+      const msg = document.createElement("td");
+      msg.className = "msg";
+      msg.textContent = event.message || "";
+      msg.title = event.message || "";
+
+      const st = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = "badge " + (event.disposition || "unmatched");
+      badge.textContent = DISPOSITION_LABEL[event.disposition] || event.disposition || "unmatched";
+      st.appendChild(badge);
+
+      tr.append(time, sender, msg, st);
+      return tr;
+    }
+
+    function eventDetailRow(event) {
+      const tr = document.createElement("tr");
+      tr.className = "event-detail";
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      const pre = document.createElement("pre");
+      pre.id = "eventMessage";
+      pre.textContent = event.message || "";
+      pre.addEventListener("mouseup", function () {
+        const sel = window.getSelection();
+        if (sel && sel.toString()) setPaused(true);
+      });
+      const hint = document.createElement("p");
+      hint.className = "meta";
+      hint.textContent = event.matched_rule
+        ? ("Matched rule " + (event.matched_rule.name || "") + " / " + (event.matched_rule.pattern || ""))
+        : "No rule matched this line.";
+      td.append(pre, hint);
+      tr.appendChild(td);
+      return tr;
+    }
+
+    function renderEvents() {
+      const body = document.getElementById("eventsBody");
+      body.replaceChildren();
+      const rows = visibleEvents().slice().reverse();
+      if (rows.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "meta";
+        td.textContent = ev.items.length === 0
+          ? "No events yet. Send syslog to port 5514 or use Test Message."
+          : "No events match this filter.";
+        tr.appendChild(td);
+        body.appendChild(tr);
+        return;
+      }
+      rows.forEach(function (event) {
+        body.appendChild(eventRow(event));
+        if (ev.selectedId === event.id) body.appendChild(eventDetailRow(event));
+      });
+    }
+
+    function selectedEventText() {
+      const pre = document.getElementById("eventMessage");
+      const sel = window.getSelection();
+      if (pre && sel && sel.rangeCount && sel.toString() && pre.contains(sel.anchorNode)) {
+        return sel.toString();
+      }
+      const event = ev.items.find(function (item) { return item.id === ev.selectedId; });
+      return event ? (event.message || "") : "";
+    }
+
+    async function useSelectionAsRegex() {
+      const text = selectedEventText();
+      if (!text) {
+        status("Select an event, or select text inside one", true);
+        return;
+      }
+      const res = await fetch("/api/regex/escape", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: text }),
+      });
+      if (!res.ok) { status("Could not escape selection", true); return; }
+      const data = await res.json();
+      document.getElementById("draftPattern").value = data.pattern || "";
+      status("Draft regex filled from selection");
+      await runPreview();
+    }
+
+    async function runPreview() {
+      const pattern = document.getElementById("draftPattern").value;
+      const label = document.getElementById("previewStatus");
+      if (!pattern.trim()) {
+        ev.previewIds = new Set();
+        label.textContent = "Matches 0 of " + ev.items.length + " recent events";
+        label.style.color = "";
+        renderEvents();
+        return;
+      }
+      const res = await fetch("/api/regex/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pattern: pattern }),
+      });
+      if (!res.ok) { status("Preview failed", true); return; }
+      const data = await res.json();
+      if (!data.valid) {
+        ev.previewIds = new Set();
+        label.textContent = data.error || "Invalid regex";
+        label.style.color = "#b91c1c";
+        renderEvents();
+        return;
+      }
+      ev.previewIds = new Set(data.event_ids || []);
+      label.style.color = "";
+      label.textContent = "Matches " + data.match_count + " of " + ev.items.length + " recent events";
+      renderEvents();
+    }
+
+    function schedulePreview() {
+      clearTimeout(ev.previewTimer);
+      ev.previewTimer = setTimeout(function () { runPreview(); }, 300);
+    }
+
+    async function addDraftAsRule() {
+      const pattern = document.getElementById("draftPattern").value.trim();
+      if (!pattern) { status("Enter a regex first", true); return; }
+      const res = await fetch("/api/regex/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pattern: pattern }),
+      });
+      if (!res.ok) { status("Could not validate regex", true); return; }
+      const data = await res.json();
+      if (!data.valid) { status(data.error || "Invalid regex", true); return; }
+      addRule({ name: "", pattern: pattern, enabled: true });
+      status("Rule added — click Save to persist");
+    }
+
+    async function pollEvents() {
+      if (ev.paused) return;
+      const res = await fetch("/api/events?after=" + ev.latestId + "&limit=500");
+      if (!res.ok) return;
+      const data = await res.json();
+      if ((data.latest_id || 0) < ev.latestId) {
+        ev.items = [];
+        ev.latestId = 0;
+        ev.selectedId = null;
+        ev.previewIds = new Set();
+        return pollEvents();
+      }
+      if (data.events && data.events.length) {
+        ev.items.push.apply(ev.items, data.events);
+        ev.latestId = data.events[data.events.length - 1].id;
+        if (ev.items.length > 500) ev.items = ev.items.slice(-500);
+        if (document.getElementById("draftPattern").value.trim()) {
+          await runPreview();
+        } else {
+          renderEvents();
+        }
+      } else {
+        ev.latestId = data.latest_id || ev.latestId;
+        if (!document.getElementById("eventsBody").childElementCount) {
+          renderEvents();
+        }
+      }
+    }
+
+    async function loadConfig() {
+      status("Loading...");
+      const res = await fetch("/api/config");
+      if (!res.ok) { status("Load failed", true); return; }
       const data = await res.json();
       const cfg = data.config;
-      document.getElementById('webhookUrl').value = cfg.webhook_url || '';
-      document.getElementById('webhookToken').value = '';
-      document.getElementById('sourceName').value = cfg.source_name || 'eventbridge';
-      document.getElementById('environment').value = cfg.environment || 'prod';
+      document.getElementById("webhookUrl").value = cfg.webhook_url || "";
+      document.getElementById("webhookToken").value = "";
+      document.getElementById("sourceName").value = cfg.source_name || "eventbridge";
+      document.getElementById("environment").value = cfg.environment || "prod";
       renderRules(cfg.rules || []);
-      status(`Loaded config @ ${{cfg.updated_at || 'unknown'}}`);
-    }}
+      status("Loaded config @ " + (cfg.updated_at || "unknown"));
+    }
 
-    async function saveConfig() {{
-      const token = document.getElementById('webhookToken').value;
-      const payload = {{
-        webhook_url: document.getElementById('webhookUrl').value.trim(),
-        webhook_token: token ? token : '__KEEP__',
-        source_name: document.getElementById('sourceName').value.trim(),
-        environment: document.getElementById('environment').value.trim(),
+    async function saveConfig() {
+      const token = document.getElementById("webhookToken").value;
+      const payload = {
+        webhook_url: document.getElementById("webhookUrl").value.trim(),
+        webhook_token: token ? token : "__KEEP__",
+        source_name: document.getElementById("sourceName").value.trim(),
+        environment: document.getElementById("environment").value.trim(),
         rules: collectRules(),
-      }};
-      const res = await fetch('/api/config', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
+      };
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-      }});
-      if (!res.ok) {{
-        const body = await res.json().catch(() => ({{ error: 'save_failed' }}));
-        status(`Save failed: ${{body.error || 'unknown'}}`, true);
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(function () { return { error: "save_failed" }; });
+        status("Save failed: " + (body.error || "unknown"), true);
         return;
-      }}
-      status('Saved');
+      }
+      status("Saved");
       await loadConfig();
-    }}
+    }
 
-    async function sendTest() {{
-      const msg = document.getElementById('testMessage').value.trim();
-      if (!msg) {{ status('Enter a test message', true); return; }}
-      const res = await fetch('/api/test', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ message: msg }}),
-      }});
-      if (!res.ok) {{ status('Test send failed', true); return; }}
-      status('Test sent');
-    }}
+    async function sendTest() {
+      const msg = document.getElementById("testMessage").value.trim();
+      if (!msg) { status("Enter a test message", true); return; }
+      const res = await fetch("/api/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: msg }),
+      });
+      if (!res.ok) { status("Test send failed", true); return; }
+      status("Test sent");
+      if (ev.paused) setPaused(false);
+      await pollEvents();
+    }
 
-    loadConfig().catch(() => status('Load failed', true));
+    document.getElementById("useSelection").addEventListener("click", function () { useSelectionAsRegex(); });
+    document.getElementById("addAsRule").addEventListener("click", function () { addDraftAsRule(); });
+    document.getElementById("draftPattern").addEventListener("input", schedulePreview);
+    document.getElementById("pauseLive").addEventListener("change", function (event) {
+      setPaused(event.target.checked);
+      if (!ev.paused) pollEvents();
+    });
+    document.querySelectorAll(".filters button").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        ev.filter = btn.getAttribute("data-filter");
+        document.querySelectorAll(".filters button").forEach(function (other) {
+          other.classList.toggle("on", other === btn);
+        });
+        renderEvents();
+      });
+    });
+    document.getElementById("sendTest").addEventListener("click", function () { sendTest(); });
+    document.getElementById("addRule").addEventListener("click", function () { addRule(); });
+    document.getElementById("saveConfig").addEventListener("click", function () { saveConfig(); });
+    document.getElementById("reloadConfig").addEventListener("click", function () { loadConfig(); });
+
+    loadConfig().catch(function () { status("Load failed", true); });
+    renderEvents();
+    pollEvents();
+    setInterval(function () { pollEvents(); }, 2000);
   </script>
 </body>
 </html>
-        """
+"""
         return page.replace("__AUTH_STATE__", auth_state)
+
+    def preview_regex(self, pattern: str) -> Dict[str, Any]:
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            return {"valid": False, "error": str(exc), "match_count": 0, "event_ids": []}
+
+        event_ids = [
+            event["id"]
+            for event in self.event_log.snapshot()
+            if compiled.search(str(event.get("message") or ""))
+        ]
+        return {
+            "valid": True,
+            "error": None,
+            "match_count": len(event_ids),
+            "event_ids": event_ids,
+        }
 
     def process_message(self, message: str, sender_ip: str) -> None:
         if not message:
@@ -506,42 +875,56 @@ class EventBridge:
             message = message[: self.max_message_length]
 
         rule = self.config.match_rule(message)
-        if not rule:
-            return
-
-        delivery = self.config.delivery()
-        webhook_url = delivery.get("webhook_url", "")
-        webhook_token = delivery.get("webhook_token", "")
-        if not webhook_url:
-            now = time.time()
-            if now - self.last_webhook_warning > 30:
-                logger.warning("No webhook_url configured; dropping matched events")
-                self.last_webhook_warning = now
-            return
-
-        fingerprint = sha256(f"{sender_ip}|{message}")
-        if self.dedupe.seen_recently(fingerprint):
-            return
-
-        payload = {
-            "event_type": "syslog.match",
-            "source": delivery.get("source_name", "eventbridge"),
-            "environment": delivery.get("environment", "prod"),
-            "timestamp": now_iso(),
-            "sender_ip": sender_ip,
-            "message": message,
-            "fingerprint": fingerprint,
-            "matched_rule": {
+        matched_rule = None
+        if rule:
+            matched_rule = {
                 "id": rule.get("id"),
                 "name": rule.get("name"),
                 "pattern": rule.get("pattern"),
-            },
-        }
+            }
 
-        try:
-            self.queue.put_nowait((payload, fingerprint, webhook_url, webhook_token))
-        except queue.Full:
-            logger.warning("Queue full; dropped event %s", fingerprint[:12])
+        disposition = "unmatched"
+        if rule:
+            delivery = self.config.delivery()
+            webhook_url = delivery.get("webhook_url", "")
+            webhook_token = delivery.get("webhook_token", "")
+            if not webhook_url:
+                disposition = "no_webhook"
+                now = time.time()
+                if now - self.last_webhook_warning > 30:
+                    logger.warning("No webhook_url configured; dropping matched events")
+                    self.last_webhook_warning = now
+            else:
+                fingerprint = sha256(f"{sender_ip}|{message}")
+                if self.dedupe.seen_recently(fingerprint):
+                    disposition = "deduped"
+                else:
+                    payload = {
+                        "event_type": "syslog.match",
+                        "source": delivery.get("source_name", "eventbridge"),
+                        "environment": delivery.get("environment", "prod"),
+                        "timestamp": now_iso(),
+                        "sender_ip": sender_ip,
+                        "message": message,
+                        "fingerprint": fingerprint,
+                        "matched_rule": matched_rule,
+                    }
+                    try:
+                        self.queue.put_nowait((payload, fingerprint, webhook_url, webhook_token))
+                        disposition = "queued"
+                    except queue.Full:
+                        disposition = "dropped"
+                        logger.warning("Queue full; dropped event %s", fingerprint[:12])
+
+        self.event_log.append(
+            {
+                "timestamp": now_iso(),
+                "sender_ip": sender_ip,
+                "message": message,
+                "disposition": disposition,
+                "matched_rule": matched_rule,
+            }
+        )
 
     def sender_loop(self) -> None:
         while True:
@@ -664,13 +1047,29 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def request_path(self) -> Tuple[str, Dict[str, List[str]]]:
+        parsed = urlparse(self.path)
+        return parsed.path, parse_qs(parsed.query)
+
+    def query_int(self, qs: Dict[str, List[str]], name: str, default: int, minimum: int, maximum: Optional[int] = None) -> int:
+        raw = (qs.get(name) or [None])[0]
+        try:
+            value = int(raw) if raw is not None and str(raw).strip() != "" else default
+        except (TypeError, ValueError):
+            value = default
+        value = max(minimum, value)
+        if maximum is not None:
+            value = min(maximum, value)
+        return value
+
     def do_GET(self) -> None:
-        if self.path.startswith("/api/") and not self.require_auth():
+        path, qs = self.request_path()
+        if path.startswith("/api/") and not self.require_auth():
             return
-        if self.path == "/" and not self.require_auth():
+        if path == "/" and not self.require_auth():
             return
 
-        if self.path == "/":
+        if path == "/":
             html = self.app().render_ui().encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -679,11 +1078,18 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
 
-        if self.path == "/api/config":
+        if path == "/api/config":
             self.write_json(HTTPStatus.OK, {"config": self.app().config.public_snapshot()})
             return
 
-        if self.path == "/healthz":
+        if path == "/api/events":
+            after = self.query_int(qs, "after", 0, 0)
+            limit = self.query_int(qs, "limit", 200, 1, 500)
+            events, latest_id, size = self.app().event_log.list_since(after=after, limit=limit)
+            self.write_json(HTTPStatus.OK, {"events": events, "latest_id": latest_id, "size": size})
+            return
+
+        if path == "/healthz":
             self.write_json(HTTPStatus.OK, {"status": "ok"})
             return
 
@@ -693,7 +1099,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if not self.require_auth():
             return
 
-        if self.path == "/api/config":
+        path, _qs = self.request_path()
+
+        if path == "/api/config":
             payload = self.read_json()
             try:
                 self.app().config.update(payload)
@@ -702,7 +1110,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 self.write_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
-        if self.path == "/api/test":
+        if path == "/api/test":
             payload = self.read_json()
             message = str(payload.get("message", "")).strip()
             if not message:
@@ -710,6 +1118,18 @@ class AdminHandler(BaseHTTPRequestHandler):
                 return
             self.app().process_message(message, "127.0.0.1")
             self.write_json(HTTPStatus.OK, {"status": "queued_if_matched"})
+            return
+
+        if path == "/api/regex/escape":
+            payload = self.read_json()
+            text = str(payload.get("text", ""))
+            self.write_json(HTTPStatus.OK, {"pattern": re.escape(text)})
+            return
+
+        if path == "/api/regex/preview":
+            payload = self.read_json()
+            pattern = str(payload.get("pattern", ""))
+            self.write_json(HTTPStatus.OK, self.app().preview_regex(pattern))
             return
 
         self.write_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
