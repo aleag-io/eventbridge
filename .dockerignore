@@ -1,0 +1,7 @@
+.git
+.github
+README.md
+.gitignore
+__pycache__
+*.pyc
+/data
